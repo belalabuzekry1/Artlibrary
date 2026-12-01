@@ -29,8 +29,30 @@
 <div id="upload-card" hidden>
 <h1>Share your artwork</h1>
 <p>Upload an AI image with the prompt behind it. It appears on your public portfolio.</p>
+<div class="type-choice" id="type-choice" role="tablist" aria-label="What are you sharing?">
+<button type="button" class="type-option is-active" data-type="image" role="tab" aria-selected="true"><strong>Upload an image</strong><span>AI image + its prompt</span></button>
+<button type="button" class="type-option" data-type="video" role="tab" aria-selected="false"><strong>Add a video</strong><span>Paste a link + its prompt</span></button>
+</div>
 <form id="upload-form" class="auth-form" novalidate>
-<div class="upload-image-row">
+<div class="video-fields" id="video-fields" hidden>
+<label>Video link
+<input name="videoUrl" id="video-url" type="url" maxlength="400" placeholder="https://www.youtube.com/watch?v=...">
+</label>
+<p class="auth-note">YouTube, Vimeo, TikTok, Facebook or Instagram. The video must stay <strong>Public</strong> (Unlisted works on YouTube and Vimeo). If you delete it or make it private, it stops playing here.</p>
+<div id="video-preview" class="video-preview" hidden></div>
+<fieldset class="materials-box">
+<legend>Materials used (optional)</legend>
+<p class="auth-note">Reference images and soundtracks you used to make the video.</p>
+<div id="mat-images" class="mat-images"></div>
+<input type="file" id="mat-input" accept="image/*" multiple hidden>
+<button class="secondary-button" id="mat-pick" type="button">Add reference images (up to 3)</button>
+<p class="auth-note">Images are shrunk to a small size to save space.</p>
+<div id="mat-sounds" class="mat-sounds"></div>
+<button class="secondary-button" id="mat-sound-add" type="button">Add a soundtrack link</button>
+</fieldset>
+<p class="auth-error" id="video-error" hidden></p>
+</div>
+<div class="upload-image-row" id="image-row">
 <img id="upload-preview" class="upload-preview" alt="Preview" hidden>
 <div>
 <input type="file" id="upload-input" accept="image/*" hidden>
@@ -43,6 +65,9 @@
 </label>
 <label>Prompt
 <textarea name="prompt" rows="4" maxlength="4000" required placeholder="The exact prompt you used"></textarea>
+</label>
+<label id="howto-wrap" hidden>How this video was made (optional)
+<textarea name="howTo" rows="4" maxlength="2000" placeholder="Notes or tips: tools used, steps, settings, what to avoid"></textarea>
 </label>
 <label>AI model
 <div class="combo" id="model-combo">
@@ -63,6 +88,7 @@
 <select name="projectId" id="upload-project"><option value="">No project (shows on its own)</option></select>
 </label>
 <label class="auth-check"><input name="confirmOwnership" type="checkbox" required> This is my own work, made with AI tools.</label>
+<label class="auth-check" id="public-check" hidden><input name="confirmPublic" type="checkbox"> I will keep this video public and will not delete it or change its privacy.</label>
 <p class="auth-error" id="upload-error" hidden></p>
 <button class="primary-button" type="submit">Publish artwork</button>
 </form>

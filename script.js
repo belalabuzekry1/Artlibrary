@@ -257,7 +257,7 @@
             "illustration": ["Illustration"],
             "nature": ["Nature"]
         };
-        var MODELS = ["Midjourney", "DALL\u00B7E", "Stable Diffusion", "Flux", "Ideogram", "ChatGPT", "Leonardo", "Runway", "Gemini", "Instinct"];
+        var MODELS = ["Midjourney", "DALL\u00B7E", "Stable Diffusion", "Flux", "Ideogram", "ChatGPT", "Leonardo", "Runway", "Gemini", "Instinct", "Veo", "Sora", "Kling", "Pika", "Hailuo", "Luma", "Wan", "Seedance"];
 
         var searchInput = document.querySelector(".search-box input");
         var heading = document.querySelector("#explore .section-heading h2");
@@ -265,7 +265,7 @@
         var latestToggle = document.getElementById("latest-toggle");
         var emptyMsg = document.getElementById("empty-msg");
         var categoryCards = Array.prototype.slice.call(document.querySelectorAll("#categories .category-card"));
-        var state = { cat: "all", model: "all", featuredOpen: false, latestOpen: false };
+        var state = { cat: "all", model: "all", type: "all", featuredOpen: false, latestOpen: false };
         var activeCard = null;
 
         /* cards */
@@ -338,9 +338,7 @@
                 var link = el("a", "latest-image");
                 link.href = "creation.html?id=" + encodeURIComponent(a.id);
                 link.setAttribute("aria-label", "View " + a.title);
-                var img = document.createElement("img");
-                img.src = a.image; img.alt = a.title; img.loading = "lazy"; img.decoding = "async";
-                link.appendChild(img);
+                link.appendChild(mediaThumb(a));
                 link.appendChild(thumbStats(a.likes, a.views));
                 return link;
             });
@@ -356,9 +354,7 @@
             card.setAttribute("role", "link");
             card.setAttribute("tabindex", "0");
             var imgWrap = el("div", "art-image");
-            var img = document.createElement("img");
-            img.src = a.image; img.alt = a.title; img.loading = "lazy"; img.decoding = "async";
-            imgWrap.appendChild(img);
+            imgWrap.appendChild(mediaThumb(a));
             var info = el("div", "art-info");
             var row = el("div", "art-title-row");
             row.appendChild(el("h3", null, a.title));
@@ -387,18 +383,52 @@
                 if (e.target !== card) return;
                 if (e.key === "Enter" || e.key === " ") { e.preventDefault(); location.href = dest; }
             });
-            card._it = { id: a.id, title: a.title, category: a.category || ("@" + a.handle), model: a.model || "", prompt: a.prompt };
+            card._it = { id: a.id, title: a.title, category: a.category || ("@" + a.handle), model: a.model || "", prompt: a.prompt, media: a.media_type === "video" ? "video" : "image" };
             card._text = norm([a.title, a.handle, a.category || "", a.model || "", a.prompt].join(" "));
             card._memberViews = a.views || 0;
             card._memberLikes = a.likes || 0;
             return card;
         }
 
+        /* All / Images / Videos tabs above the grid */
+        var typeTabs = el("div", "type-tabs");
+        [["all", "All"], ["image", "Images"], ["video", "Videos"]].forEach(function (t) {
+            var b = el("button", "type-tab", t[1]);
+            b.type = "button"; b.dataset.type = t[0];
+            b.addEventListener("click", function () {
+                state.type = t[0];
+                if (t[0] === "video") loadVideos();
+                render(); toExplore();
+            });
+            typeTabs.appendChild(b);
+        });
+        grid.parentNode.insertBefore(typeTabs, grid);
+        var videosLoaded = false;
+        function loadVideos() {
+            if (videosLoaded) return;
+            videosLoaded = true;
+            fetch("api/featured?type=video").then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+                if (!d || !d.artworks) return;
+                var have = {};
+                cards.forEach(function (c) { if (c._it) have[c._it.id] = true; });
+                d.artworks.filter(function (a) { return !have[a.id]; }).forEach(function (a) {
+                    var c = buildMemberCard(a);
+                    c._views = c._memberViews; c._likes = c._memberLikes;
+                    grid.appendChild(c);
+                    cards.push(c);
+                });
+                render();
+            }).catch(function () { videosLoaded = false; });
+        }
+        if (location.hash === "#videos") { state.type = "video"; loadVideos(); }
+
         fetch("api/featured").then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
             if (!d) return;
             var pageStats = {};
             (d.pages || []).forEach(function (p) { pageStats[p.page] = p; });
-            var memberCards = (d.artworks || []).map(buildMemberCard);
+            var haveIds = {};
+            cards.forEach(function (c) { if (c._it) haveIds[c._it.id] = true; });
+            var memberCards = (d.artworks || []).filter(function (a) { return !haveIds[a.id]; }).map(buildMemberCard);
             memberCards.slice().reverse().forEach(function (c) { grid.insertBefore(c, grid.firstChild); });
             cards = memberCards.concat(cards);
             cards.forEach(function (c) {
@@ -446,14 +476,15 @@
 
         function render() {
             var words = norm(searchInput && searchInput.value).split(" ").filter(Boolean);
-            var filtersOn = words.length > 0 || state.cat !== "all" || state.model !== "all";
+            var filtersOn = words.length > 0 || state.cat !== "all" || state.model !== "all" || state.type !== "all";
             var catNames = state.cat === "all" ? null : (CATS[state.cat] || []);
             var shown = 0, matched = 0;
             cards.forEach(function (c) {
                 var it = c._it;
                 var ok = !c._hiddenByMe && words.every(function (w) { return c._text.indexOf(w) > -1; }) &&
                     (!catNames || catNames.indexOf(it.category) > -1) &&
-                    (state.model === "all" || norm(it.model) === state.model);
+                    (state.model === "all" || norm(it.model) === state.model) &&
+                    (state.type === "all" || (state.type === "video") === (it.media === "video"));
                 if (ok) matched++;
                 var visible = ok && (filtersOn || state.featuredOpen || shown < PREVIEW);
                 if (visible) shown++;
@@ -472,7 +503,14 @@
             if (words.length) heading.textContent = "Search results: " + searchInput.value.trim();
             else if (state.cat !== "all" && activeCard) heading.textContent = "Explore: " + activeCard.querySelector("strong").textContent;
             else if (state.model !== "all") heading.textContent = "Model: " + modelLabel(state.model);
+            else if (state.type === "video") heading.textContent = "\u2726 Video Prompts";
+            else if (state.type === "image") heading.textContent = "\u2726 Image Prompts";
             else heading.textContent = "\u2726 Featured Prompts";
+            if (typeTabs) Array.prototype.forEach.call(typeTabs.children, function (b) {
+                var on = b.dataset.type === state.type;
+                b.classList.toggle("is-active", on);
+                b.setAttribute("aria-pressed", on ? "true" : "false");
+            });
             if (catSelect) catSelect.value = state.cat;
             if (modelSelect) modelSelect.value = state.model;
         }
@@ -637,6 +675,7 @@
         ["sexual", "Sexual activity"],
         ["racism", "Racism or hate"],
         ["bullying", "Bullying or harassment"],
+        ["broken_link", "Video link not working"],
         ["other", "Something else"],
     ];
 
@@ -783,6 +822,28 @@
         t.innerHTML = "\u2665 " + (likes || 0) + " \u00B7 " + EYE_ICON + " " + (views || 0);
         return t;
     }
+    /* Thumbnails: images as-is; videos get a play badge, or a placeholder when the platform gives no preview picture */
+    function mediaThumb(a) {
+        var isVideo = a.media_type === "video";
+        var node;
+        if (a.image) {
+            node = document.createElement("img");
+            node.src = a.image; node.alt = a.title || ""; node.loading = "lazy"; node.decoding = "async";
+            node.referrerPolicy = "no-referrer";
+            if (!isVideo) return node;
+        } else if (isVideo) {
+            node = el("span", "video-placeholder", (a.video && a.video.platform ? a.video.platform : "video"));
+        } else {
+            node = document.createElement("img");
+            node.alt = a.title || "";
+            return node;
+        }
+        var holder = el("span", "video-thumb");
+        holder.appendChild(node);
+        holder.appendChild(el("span", "play-badge", "\u25B6"));
+        return holder;
+    }
+    window.ArtMedia = { thumb: mediaThumb };
     window.ArtReactions = { build: buildReactionBar };
     window.ArtStats = { row: cardStats, thumb: thumbStats, EYE_ICON: EYE_ICON, SAVE_ICON: SAVE_ICON };
 

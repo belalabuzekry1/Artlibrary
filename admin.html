@@ -281,7 +281,7 @@
     if (!data || !data.reports || !data.reports.length) return;
     var section = document.getElementById("admin-reports-section");
     var body = document.getElementById("admin-reports");
-    var reasons = { nudity: "Nudity", sexual: "Sexual activity", racism: "Racism or hate", bullying: "Bullying or harassment", other: "Something else" };
+    var reasons = { nudity: "Nudity", sexual: "Sexual activity", racism: "Racism or hate", bullying: "Bullying or harassment", broken_link: "Video link not working", other: "Something else" };
     data.reports.forEach(function (entry) {
       var row = document.createElement("tr");
       var work = entry.artwork_id.indexOf("static:") === 0

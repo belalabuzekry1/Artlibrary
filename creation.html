@@ -36,6 +36,10 @@
 <span class="creation-category" id="creation-category" hidden></span>
 <h2 id="creation-prompt-label">Prompt</h2>
 <div class="prompt-box" id="creation-prompt"></div>
+<div id="creation-howto" hidden>
+<h2>How this video was made</h2>
+<div class="prompt-box howto-box" id="creation-howto-text"></div>
+</div>
 <button class="primary-button" id="creation-copy" type="button">Copy prompt</button>
 <button class="secondary-button" id="creation-edit" type="button" hidden>Edit</button>
 <button class="secondary-button danger-button" id="creation-admin-delete" type="button" hidden>Delete (admin)</button>
@@ -64,6 +68,9 @@
 <label>Prompt
 <textarea name="prompt" rows="6" maxlength="4000" required></textarea>
 </label>
+<label id="edit-howto-wrap" hidden>How this video was made (optional)
+<textarea name="howTo" rows="4" maxlength="2000"></textarea>
+</label>
 <label>Make-it-yours hint (optional)
 <textarea name="editableHint" rows="2" maxlength="500"></textarea>
 </label>
@@ -75,6 +82,10 @@
 <p class="form-status" id="creation-edit-status" hidden></p>
 </form>
 <p class="auth-note" id="creation-copied" hidden>Copied.</p>
+<div id="creation-materials" hidden>
+<h2>Materials used</h2>
+<div id="creation-materials-list" class="mat-list"></div>
+</div>
 <div id="creation-hint-wrap" hidden>
 <h2>Make it yours</h2>
 <p class="auth-note" id="creation-hint"></p>

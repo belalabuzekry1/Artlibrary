@@ -33,7 +33,11 @@
         var image = null; // {dataUrl, width, height}
 
         /* AI model: dropdown list + free text */
-        var MODEL_OPTIONS = ["Midjourney", "DALL-E / ChatGPT", "Gemini (Nano Banana)", "Stable Diffusion", "Flux", "Ideogram", "Leonardo AI", "Adobe Firefly", "Recraft", "Runway", "Instinct"];
+        var IMAGE_MODELS = ["Midjourney", "DALL-E / ChatGPT", "Gemini (Nano Banana)", "Stable Diffusion", "Flux", "Ideogram", "Leonardo AI", "Adobe Firefly", "Recraft", "Runway", "Instinct"];
+        var VIDEO_MODELS = ["Veo (Google)", "Sora (OpenAI)", "Kling", "Runway", "Pika", "Hailuo (MiniMax)", "Luma Dream Machine", "Wan", "Seedance", "Hunyuan Video", "PixVerse", "Vidu", "Higgsfield", "Midjourney Video", "Grok Imagine", "Adobe Firefly Video"];
+        var mediaType = "image";
+        var videoInfo = null; // last checked link
+        var MODEL_OPTIONS = IMAGE_MODELS;
         var combo = document.getElementById("model-combo");
         if (combo) {
             var modelInput = combo.querySelector("input[name=model]");
@@ -167,18 +171,169 @@
             e.target.value = "";
         });
 
+        /* Image or video choice */
+        var typeChoice = document.getElementById("type-choice");
+        var videoFields = document.getElementById("video-fields");
+        var imageRow = document.getElementById("image-row");
+        var publicCheck = document.getElementById("public-check");
+        var videoUrlInput = document.getElementById("video-url");
+        var previewBox = document.getElementById("video-preview");
+        var videoErr = document.getElementById("video-error");
+        function setType(t) {
+            mediaType = t;
+            MODEL_OPTIONS = t === "video" ? VIDEO_MODELS : IMAGE_MODELS;
+            if (form.elements.model) form.elements.model.value = "";
+            Array.prototype.forEach.call(typeChoice.querySelectorAll(".type-option"), function (b) {
+                var on = b.dataset.type === t;
+                b.classList.toggle("is-active", on);
+                b.setAttribute("aria-selected", on ? "true" : "false");
+            });
+            videoFields.hidden = t !== "video";
+            publicCheck.hidden = t !== "video";
+            document.getElementById("howto-wrap").hidden = t !== "video";
+            imageRow.hidden = t === "video";
+            document.getElementById("upload-error").hidden = true;
+            form.querySelector("button[type=submit]").textContent = t === "video" ? "Publish video" : "Publish artwork";
+            var h = document.querySelector("#upload-card h1");
+            if (h) h.textContent = t === "video" ? "Share your video prompt" : "Share your artwork";
+            var sub = document.querySelector("#upload-card h1 + p");
+            if (sub) sub.textContent = t === "video" ? "Add a link to your AI video with the prompt behind it. It appears on your public portfolio." : "Upload an AI image with the prompt behind it. It appears on your public portfolio.";
+        }
+        if (typeChoice) typeChoice.addEventListener("click", function (e) {
+            var b = e.target.closest(".type-option");
+            if (b) setType(b.dataset.type);
+        });
+        /* optional materials: small reference images + soundtrack links */
+        var matImages = []; // data URLs (webp)
+        var matImagesBox = document.getElementById("mat-images");
+        var matSoundsBox = document.getElementById("mat-sounds");
+        function renderMatImages() {
+            matImagesBox.textContent = "";
+            matImages.forEach(function (d, i) {
+                var w = document.createElement("span");
+                w.className = "mat-thumb";
+                var im = document.createElement("img");
+                im.src = d; im.alt = "Reference image " + (i + 1);
+                var x = document.createElement("button");
+                x.type = "button"; x.textContent = "\u00D7"; x.setAttribute("aria-label", "Remove image");
+                x.addEventListener("click", function () { matImages.splice(i, 1); renderMatImages(); });
+                w.appendChild(im); w.appendChild(x);
+                matImagesBox.appendChild(w);
+            });
+            document.getElementById("mat-pick").hidden = matImages.length >= 3;
+        }
+        function shrinkImage(file) {
+            return new Promise(function (resolve) {
+                if (!/^image\//.test(file.type)) { resolve(null); return; }
+                var reader = new FileReader();
+                reader.onload = function () {
+                    var img = new Image();
+                    img.onload = function () {
+                        var max = 900, w = img.width, h = img.height;
+                        if (w > max || h > max) { var r = Math.min(max / w, max / h); w = Math.round(w * r); h = Math.round(h * r); }
+                        var c = document.createElement("canvas"); c.width = w; c.height = h;
+                        c.getContext("2d").drawImage(img, 0, 0, w, h);
+                        var q = 0.72, out = c.toDataURL("image/webp", q);
+                        while (out.length > 300000 && q > 0.35) { q -= 0.1; out = c.toDataURL("image/webp", q); }
+                        resolve(out.indexOf("data:image/webp") === 0 && out.length <= 330000 ? out : null);
+                    };
+                    img.onerror = function () { resolve(null); };
+                    img.src = reader.result;
+                };
+                reader.onerror = function () { resolve(null); };
+                reader.readAsDataURL(file);
+            });
+        }
+        document.getElementById("mat-pick").addEventListener("click", function () { document.getElementById("mat-input").click(); });
+        document.getElementById("mat-input").addEventListener("change", function (e) {
+            var files = Array.prototype.slice.call(e.target.files || [], 0, 3 - matImages.length);
+            e.target.value = "";
+            Promise.all(files.map(shrinkImage)).then(function (outs) {
+                var bad = false;
+                outs.forEach(function (o) { if (o && matImages.length < 3) matImages.push(o); else bad = true; });
+                renderMatImages();
+                if (bad) showError(document.getElementById("video-error"), "One image could not be used. Try a smaller one.");
+            });
+        });
+        function addSoundRow() {
+            if (matSoundsBox.children.length >= 3) return;
+            var row = document.createElement("div");
+            row.className = "mat-sound-row";
+            var label = document.createElement("input");
+            label.type = "text"; label.maxLength = 60; label.placeholder = "Track name (optional)";
+            var url = document.createElement("input");
+            url.type = "url"; url.maxLength = 400; url.placeholder = "https://... link to the track";
+            var x = document.createElement("button");
+            x.type = "button"; x.textContent = "\u00D7"; x.setAttribute("aria-label", "Remove soundtrack");
+            x.addEventListener("click", function () { row.remove(); document.getElementById("mat-sound-add").hidden = false; });
+            row.appendChild(label); row.appendChild(url); row.appendChild(x);
+            matSoundsBox.appendChild(row);
+            document.getElementById("mat-sound-add").hidden = matSoundsBox.children.length >= 3;
+        }
+        document.getElementById("mat-sound-add").addEventListener("click", addSoundRow);
+        function collectSounds() {
+            return Array.prototype.map.call(matSoundsBox.children, function (r) {
+                var ins = r.querySelectorAll("input");
+                return { label: ins[0].value.trim(), url: ins[1].value.trim() };
+            }).filter(function (t) { return t.url; });
+        }
+
+        var lastChecked = "";
+        function checkLink() {
+            var v = (videoUrlInput.value || "").trim();
+            if (!v || v === lastChecked) return;
+            lastChecked = v;
+            videoErr.hidden = true;
+            previewBox.hidden = true;
+            previewBox.textContent = "Checking the link...";
+            previewBox.hidden = false;
+            postJson("api/video-preview", { videoUrl: v }).then(function (res) {
+                if (res.status < 200 || res.status >= 300) {
+                    previewBox.hidden = true;
+                    showError(videoErr, res.data.error || "Could not check that link.");
+                    return;
+                }
+                var d = res.data;
+                previewBox.textContent = "";
+                var frame = document.createElement("iframe");
+                frame.src = d.embed;
+                frame.loading = "lazy";
+                frame.allow = "encrypted-media; picture-in-picture; fullscreen";
+                frame.setAttribute("allowfullscreen", "");
+                frame.referrerPolicy = "strict-origin-when-cross-origin";
+                frame.className = "video-frame video-frame-" + d.platform;
+                previewBox.appendChild(frame);
+                var note = document.createElement("p");
+                note.className = "auth-note";
+                note.textContent = d.verified
+                    ? "Link checked. This is how your video will look."
+                    : "We cannot confirm this " + d.platform + " video automatically. If the preview above does not play, check that the video is public.";
+                previewBox.appendChild(note);
+                previewBox.hidden = false;
+            }).catch(function () {
+                previewBox.hidden = true;
+                showError(videoErr, "Could not check the link. Try again.");
+            });
+        }
+        if (videoUrlInput) {
+            videoUrlInput.addEventListener("change", checkLink);
+            videoUrlInput.addEventListener("paste", function () { setTimeout(checkLink, 50); });
+        }
+
         form.addEventListener("submit", function (e) {
             e.preventDefault();
             var errorEl = document.getElementById("upload-error");
             errorEl.hidden = true;
-            if (!image) { showError(errorEl, "Choose an image first."); return; }
-            if (!form.elements.confirmOwnership.checked) { showError(errorEl, "Please confirm the artwork is yours and made with AI."); return; }
+            if (mediaType === "image" && !image) { showError(errorEl, "Choose an image first."); return; }
+            if (mediaType === "video" && !(form.elements.videoUrl.value || "").trim()) { showError(errorEl, "Paste the video link first."); return; }
+            if (!form.elements.confirmOwnership.checked) { showError(errorEl, "Please confirm the work is yours and made with AI."); return; }
+            if (mediaType === "video" && !form.elements.confirmPublic.checked) { showError(errorEl, "Please confirm the video will stay public."); return; }
             addTag(tagsField ? tagsField.value : "");
             var tags = tagChips.slice(0, 10);
             var button = form.querySelector("button[type=submit]");
             button.disabled = true;
             button.textContent = "Publishing...";
-            postJson("api/artworks", {
+            var payload = {
                 title: (form.elements.title.value || "").trim(),
                 prompt: form.elements.prompt.value || "",
                 model: (form.elements.model.value || "").trim(),
@@ -186,10 +341,25 @@
                 editableHint: form.elements.editableHint.value || "",
                 projectId: form.elements.projectId.value || "",
                 confirmOwnership: true,
-                image: image.dataUrl,
-                width: image.width,
-                height: image.height,
-            }).then(function (res) {
+            };
+            if (mediaType === "video") {
+                payload.mediaType = "video";
+                payload.videoUrl = (form.elements.videoUrl.value || "").trim();
+                payload.confirmPublic = true;
+                payload.howTo = form.elements.howTo.value || "";
+                payload.materialImages = matImages;
+                payload.soundtracks = collectSounds();
+                if (payload.soundtracks.some(function (t) { return t.url.indexOf("https://") !== 0; })) {
+                    showError(errorEl, "Soundtrack links must start with https://");
+                    button.disabled = false; button.textContent = "Publish video";
+                    return;
+                }
+            } else {
+                payload.image = image.dataUrl;
+                payload.width = image.width;
+                payload.height = image.height;
+            }
+            postJson("api/artworks", payload).then(function (res) {
                 if (res.status >= 200 && res.status < 300) {
                     card.hidden = true;
                     document.getElementById("upload-done").hidden = false;
@@ -198,11 +368,11 @@
                 }
                 showError(errorEl, res.data.error || "Could not publish. Please try again.");
                 button.disabled = false;
-                button.textContent = "Publish artwork";
+                button.textContent = mediaType === "video" ? "Publish video" : "Publish artwork";
             }).catch(function () {
                 showError(errorEl, "Could not reach the server. Check your connection and try again.");
                 button.disabled = false;
-                button.textContent = "Publish artwork";
+                button.textContent = mediaType === "video" ? "Publish video" : "Publish artwork";
             });
         });
 
@@ -276,10 +446,8 @@
             var link = document.createElement("a");
             link.className = "gallery-card";
             link.href = "creation.html?id=" + a.id;
-            var img = document.createElement("img");
-            img.src = a.image;
-            img.alt = a.title;
-            img.loading = "lazy";
+            var img = window.ArtMedia ? window.ArtMedia.thumb(a) : document.createElement("img");
+            if (!window.ArtMedia) { img.src = a.image; img.alt = a.title; img.loading = "lazy"; }
             var label = document.createElement("span");
             label.className = "gallery-card-title";
             label.textContent = a.title;
@@ -300,6 +468,12 @@
         var card = document.getElementById("creation-card");
         if (!card) return;
         var id = new URLSearchParams(window.location.search).get("id") || "";
+        function showHowto(a) {
+            var hb = document.getElementById("creation-howto");
+            if (!hb) return;
+            document.getElementById("creation-howto-text").textContent = a.howto || "";
+            hb.hidden = !(a.media_type === "video" && a.howto);
+        }
         fetch("api/artwork/" + id, { credentials: "same-origin" }).then(function (r) {
             if (!r.ok) throw new Error("missing");
             return r.json();
@@ -307,8 +481,32 @@
             var a = data.artwork;
             var owner = data.owner;
             document.title = a.title + " | ArtLibrary";
-            document.getElementById("creation-image").src = a.image;
-            document.getElementById("creation-image").alt = a.title;
+            if (a.media_type === "video" && a.video && a.video.embed) {
+                var wrap = document.querySelector(".creation-image-wrap");
+                wrap.textContent = "";
+                var frame = document.createElement("iframe");
+                frame.src = a.video.embed;
+                frame.allow = "encrypted-media; picture-in-picture; fullscreen";
+                frame.setAttribute("allowfullscreen", "");
+                frame.referrerPolicy = "strict-origin-when-cross-origin";
+                frame.title = a.title;
+                frame.className = "video-frame video-frame-" + a.video.platform;
+                wrap.appendChild(frame);
+                var open = document.createElement("p");
+                open.className = "auth-note video-open";
+                var link = document.createElement("a");
+                link.href = a.video.url;
+                link.target = "_blank";
+                link.rel = "noopener noreferrer";
+                link.textContent = "Not playing? Watch on " + a.video.platform.charAt(0).toUpperCase() + a.video.platform.slice(1);
+                open.appendChild(link);
+                wrap.appendChild(open);
+                var delBtn = document.getElementById("creation-delete");
+                if (delBtn) delBtn.textContent = "Delete video";
+            } else {
+                document.getElementById("creation-image").src = a.image;
+                document.getElementById("creation-image").alt = a.title;
+            }
             document.getElementById("creation-title").textContent = a.title;
             var ownerLink = document.getElementById("creation-owner");
             ownerLink.textContent = owner.name;
@@ -329,6 +527,28 @@
                 var copyBtn = document.getElementById("creation-copy");
                 copyBtn.parentNode.insertBefore(window.ArtReactions.build(a.id), copyBtn);
             }
+            showHowto(a);
+            if (a.materials) {
+                var mbox = document.getElementById("creation-materials");
+                var mlist = document.getElementById("creation-materials-list");
+                (a.materials.images || []).forEach(function (src) {
+                    var l = document.createElement("a");
+                    l.href = src; l.target = "_blank"; l.rel = "noopener";
+                    var im = document.createElement("img");
+                    im.src = src; im.alt = "Reference image"; im.loading = "lazy"; im.className = "mat-ref";
+                    l.appendChild(im); mlist.appendChild(l);
+                });
+                (a.materials.soundtracks || []).forEach(function (t) {
+                    var p = document.createElement("p");
+                    p.className = "mat-track";
+                    p.appendChild(document.createTextNode("\u266A "));
+                    var l = document.createElement("a");
+                    l.href = t.url; l.target = "_blank"; l.rel = "noopener noreferrer nofollow ugc";
+                    l.textContent = t.label;
+                    p.appendChild(l); mlist.appendChild(p);
+                });
+                mbox.hidden = false;
+            }
             if (a.editable_hint) {
                 document.getElementById("creation-hint").textContent = a.editable_hint;
                 document.getElementById("creation-hint-wrap").hidden = false;
@@ -343,7 +563,7 @@
 
         /* Owner-only edit mode: same fields as uploading fresh */
         var CATEGORY_OPTIONS = ["3D Render", "Animals", "Anime", "Architecture", "Cinematic", "Fantasy", "Illustration", "Logo Design", "Nature", "Product", "Realistic", "Sci-Fi"];
-        var MODEL_OPTIONS = ["Midjourney", "DALL-E / ChatGPT", "Gemini (Nano Banana)", "Stable Diffusion", "Flux", "Ideogram", "Leonardo AI", "Adobe Firefly", "Recraft", "Runway", "Instinct"];
+        var MODEL_OPTIONS = ["Midjourney", "DALL-E / ChatGPT", "Gemini (Nano Banana)", "Stable Diffusion", "Flux", "Ideogram", "Leonardo AI", "Adobe Firefly", "Recraft", "Runway", "Instinct"].concat(["Veo (Google)", "Sora (OpenAI)", "Kling", "Runway", "Pika", "Hailuo (MiniMax)", "Luma Dream Machine", "Wan", "Seedance", "Hunyuan Video", "PixVerse", "Vidu", "Higgsfield", "Midjourney Video", "Grok Imagine", "Adobe Firefly Video"].filter(function (m) { return m !== "Runway"; }));
         function setupEdit(a, owner) {
             var editBtn = document.getElementById("creation-edit");
             var form = document.getElementById("creation-edit-form");
@@ -470,6 +690,8 @@
                 catSelect.value = a.category || "";
                 form.elements.prompt.value = a.prompt || "";
                 form.elements.editableHint.value = a.editable_hint || "";
+                var ehw = document.getElementById("edit-howto-wrap");
+                if (ehw) { ehw.hidden = a.media_type !== "video"; form.elements.howTo.value = a.howto || ""; }
                 tagChips = (a.tags || []).slice(0, 10);
                 renderChips();
                 displayEls.forEach(function (id) { document.getElementById(id).hidden = true; });
@@ -512,6 +734,7 @@
                     model: (modelInput.value || "").trim(),
                     prompt: form.elements.prompt.value || "",
                     editableHint: form.elements.editableHint.value || "",
+                    howTo: a.media_type === "video" ? (form.elements.howTo.value || "") : undefined,
                     category: catSelect.value,
                     tags: tagChips.slice(0, 10),
                 }).then(function (res) {
@@ -519,6 +742,7 @@
                     saveBtn.textContent = "Save changes";
                     if (res.status >= 200 && res.status < 300 && res.data.artwork) {
                         a = res.data.artwork;
+                        showHowto(a);
                         document.title = a.title + " | ArtLibrary";
                         document.getElementById("creation-title").textContent = a.title;
                         document.getElementById("creation-model").textContent = a.model ? "Made with " + a.model : "";
