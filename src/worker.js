@@ -68,7 +68,7 @@ export default {
 async function serveImage(request, env, url) {
   if (!env.IMAGES) return new Response("Not found", { status: 404 });
   const key = decodeURIComponent(url.pathname.slice(5));
-  if (!/^artworks\/[A-Za-z0-9-]+\/[A-Za-z0-9-]+\.webp$/.test(key)) return new Response("Not found", { status: 404 });
+  if (!/^(artworks|materials)\/[A-Za-z0-9-]+\/[A-Za-z0-9-]+\.webp$/.test(key)) return new Response("Not found", { status: 404 });
   const object = await env.IMAGES.get(key);
   if (!object) return new Response("Not found", { status: 404 });
   return new Response(object.body, {
@@ -89,6 +89,7 @@ async function handleApi(request, env, url) {
     return json({ error: "Forbidden" }, 403);
   }
 
+  await ensureVideoSchema(env);
   if (url.pathname === "/api/auth/google" && request.method === "GET") return googleStart(request, env);
   if (url.pathname === "/api/auth/google/callback" && request.method === "GET") return googleCallback(request, env);
   if (url.pathname === "/api/verify-email" && request.method === "POST") return verifyEmail(request, env);
@@ -110,6 +111,7 @@ async function handleApi(request, env, url) {
   if (url.pathname === "/api/admin/deletions" && request.method === "GET") return adminDeletions(request, env);
   if (url.pathname === "/api/me" && request.method === "GET") return me(request, env);
   if (url.pathname === "/api/artworks" && request.method === "POST") return createArtwork(request, env);
+  if (url.pathname === "/api/video-preview" && request.method === "POST") return videoPreview(request, env);
   if (url.pathname === "/api/my/artworks" && request.method === "GET") return myArtworks(request, env);
   if (url.pathname === "/api/my/projects" && request.method === "GET") return myProjects(request, env);
   if (url.pathname === "/api/projects" && request.method === "POST") return createProject(request, env);
@@ -1144,10 +1146,10 @@ async function deleteAccount(request, env) {
 </div>`);
   } catch (err) { /* feedback row is already stored for the dashboard */ }
   // Remove the member's art: image objects in R2, then the rows.
-  const artRows = await env.DB.prepare("SELECT id, image_key FROM artworks WHERE user_id = ?").bind(user.id).all();
+  const artRows = await env.DB.prepare("SELECT id, image_key, materials FROM artworks WHERE user_id = ?").bind(user.id).all();
   for (const row of artRows.results || []) {
-    if (env.IMAGES && row.image_key) {
-      try { await env.IMAGES.delete(row.image_key); } catch (err) { /* row deletion still proceeds */ }
+    if (env.IMAGES) {
+      try { await deleteWorkFiles(env, row); } catch (err) { /* row deletion still proceeds */ }
     }
   }
   await env.DB.prepare("DELETE FROM project_items WHERE artwork_id IN (SELECT id FROM artworks WHERE user_id = ?) OR project_id IN (SELECT id FROM projects WHERE user_id = ?)").bind(user.id, user.id).run();
@@ -1177,6 +1179,7 @@ const MODEL_MAX = 60;
 const TAG_MAX = 30;
 const TAGS_MAX = 10;
 const HINT_MAX = 500;
+const HOWTO_MAX = 2000;
 
 function cleanTags(tags) {
   if (!Array.isArray(tags)) return null;
@@ -1247,6 +1250,188 @@ function guessCategory(title, prompt, tags) {
   return best;
 }
 
+
+/* ---------------- video works (link-only, nothing is uploaded) ---------------- */
+
+let videoSchemaReady = false;
+async function ensureVideoSchema(env) {
+  if (videoSchemaReady) return;
+  const cols = ["media_type TEXT DEFAULT 'image'", "video_url TEXT", "video_platform TEXT", "video_embed TEXT", "video_thumb TEXT", "materials TEXT", "howto TEXT"];
+  for (const c of cols) {
+    try { await env.DB.prepare("ALTER TABLE artworks ADD COLUMN " + c).run(); } catch (e) { /* column already there */ }
+  }
+  videoSchemaReady = true;
+}
+
+const VIDEO_UA = { "User-Agent": "Mozilla/5.0 (compatible; ArtLibraryBot/1.0; +https://artlibrary.ai)" };
+
+async function fetchJsonQuick(url) {
+  try {
+    const res = await fetch(url, { headers: VIDEO_UA, redirect: "follow", signal: AbortSignal.timeout(6000) });
+    if (!res.ok) return { ok: false, status: res.status };
+    return { ok: true, data: await res.json() };
+  } catch (e) {
+    return { ok: false, status: 0 };
+  }
+}
+
+/* Returns { platform, url, embed, thumb, verified } or { error }. Only https links from the allowed platforms. */
+async function resolveVideoLink(raw) {
+  let u;
+  try { u = new URL(String(raw || "").trim()); } catch (e) { return { error: "That does not look like a link. Paste the full video link." }; }
+  if (u.protocol !== "https:") return { error: "The link must start with https://" };
+  const host = u.hostname.toLowerCase().replace(/^(www\.|m\.|mobile\.)/, "");
+  const bad = { error: "We could not read that video link. Check it is the direct link to one video." };
+  // YouTube
+  if (host === "youtube.com" || host === "youtu.be" || host === "music.youtube.com") {
+    let id = "";
+    if (host === "youtu.be") id = u.pathname.split("/")[1] || "";
+    else if (u.pathname === "/watch") id = u.searchParams.get("v") || "";
+    else { const m = u.pathname.match(/^\/(shorts|embed|live|v)\/([A-Za-z0-9_-]{11})/); if (m) id = m[2]; }
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return bad;
+    const canonical = "https://www.youtube.com/watch?v=" + id;
+    const o = await fetchJsonQuick("https://www.youtube.com/oembed?format=json&url=" + encodeURIComponent(canonical));
+    if (!o.ok && o.status >= 400 && o.status < 500) return { error: "That YouTube video is private, removed or not embeddable. Set it to Public or Unlisted and try again." };
+    return { platform: "youtube", url: canonical, embed: "https://www.youtube-nocookie.com/embed/" + id, thumb: "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg", verified: o.ok };
+  }
+  // Vimeo
+  if (host === "vimeo.com" || host === "player.vimeo.com") {
+    const m = u.pathname.match(/\/(?:video\/)?(\d{6,12})(?:\/([a-f0-9]{8,}))?/);
+    if (!m) return bad;
+    const canonical = "https://vimeo.com/" + m[1] + (m[2] ? "/" + m[2] : "");
+    const o = await fetchJsonQuick("https://vimeo.com/api/oembed.json?url=" + encodeURIComponent(canonical));
+    if (!o.ok && o.status >= 400 && o.status < 500) return { error: "That Vimeo video is private or removed. Make it public and try again." };
+    const hash = m[2] ? "?h=" + m[2] : "";
+    return { platform: "vimeo", url: canonical, embed: "https://player.vimeo.com/video/" + m[1] + hash, thumb: (o.ok && o.data && o.data.thumbnail_url) || "", verified: o.ok };
+  }
+  // TikTok
+  if (host === "tiktok.com" || host === "vm.tiktok.com" || host === "vt.tiktok.com") {
+    let target = u.toString();
+    if (host !== "tiktok.com") {
+      try {
+        const r = await fetch(target, { headers: VIDEO_UA, redirect: "follow", signal: AbortSignal.timeout(6000) });
+        target = r.url || target;
+      } catch (e) { return bad; }
+    }
+    const m = target.match(/tiktok\.com\/@[^/]+\/video\/(\d{8,25})/);
+    if (!m) return bad;
+    const canonical = target.split("?")[0];
+    const o = await fetchJsonQuick("https://www.tiktok.com/oembed?url=" + encodeURIComponent(canonical));
+    if (!o.ok && o.status >= 400 && o.status < 500) return { error: "That TikTok video is private or removed. Make it public and try again." };
+    return { platform: "tiktok", url: canonical, embed: "https://www.tiktok.com/embed/v2/" + m[1], thumb: (o.ok && o.data && o.data.thumbnail_url) || "", verified: o.ok };
+  }
+  // Instagram
+  if (host === "instagram.com") {
+    const m = u.pathname.match(/^\/(?:[A-Za-z0-9._]+\/)?(reel|reels|p|tv)\/([A-Za-z0-9_-]{5,})/);
+    if (!m) return bad;
+    const kind = m[1] === "reels" ? "reel" : m[1];
+    const canonical = "https://www.instagram.com/" + kind + "/" + m[2] + "/";
+    return { platform: "instagram", url: canonical, embed: canonical + "embed", thumb: "", verified: false };
+  }
+  // Facebook
+  if (host === "facebook.com" || host === "fb.watch" || host === "fb.com") {
+    const okPath = host === "fb.watch" || /\/(videos?|reel|watch|share\/[rv])\b/.test(u.pathname) || u.searchParams.has("v");
+    if (!okPath) return bad;
+    const canonical = u.toString();
+    return { platform: "facebook", url: canonical, embed: "https://www.facebook.com/plugins/video.php?show_text=false&href=" + encodeURIComponent(canonical), thumb: "", verified: false };
+  }
+  return { error: "Supported links: YouTube, Vimeo, TikTok, Facebook and Instagram." };
+}
+
+async function videoPreview(request, env) {
+  const user = await getSessionUser(request, env);
+  if (!user) return json({ error: "Please sign in first." }, 401);
+  const body = await readJson(request, 3000);
+  const link = await resolveVideoLink(body && body.videoUrl);
+  if (link.error) return json({ error: link.error }, 400);
+  return json({ ok: true, platform: link.platform, embed: link.embed, thumb: link.thumb || "", url: link.url, verified: link.verified });
+}
+
+async function createVideoWork(env, user, body) {
+  const title = typeof body.title === "string" ? body.title.replace(/\s+/g, " ").trim().slice(0, TITLE_MAX) : "";
+  const prompt = typeof body.prompt === "string" ? body.prompt.trim().slice(0, PROMPT_MAX) : "";
+  const model = typeof body.model === "string" ? body.model.replace(/\s+/g, " ").trim().slice(0, MODEL_MAX) : "";
+  const hint = typeof body.editableHint === "string" ? body.editableHint.trim().slice(0, HINT_MAX) : "";
+  const tags = cleanTags(body.tags);
+  const howto = typeof body.howTo === "string" ? body.howTo.trim().slice(0, HOWTO_MAX) : "";
+  if (!title) return json({ error: "Give your video a title." }, 400);
+  if (!prompt) return json({ error: "Add the prompt you used." }, 400);
+  if (body.confirmOwnership !== true) return json({ error: "Please confirm the video is yours and made with AI." }, 400);
+  if (body.confirmPublic !== true) return json({ error: "Please confirm the video link stays public and is not deleted." }, 400);
+  const link = await resolveVideoLink(body.videoUrl);
+  if (link.error) return json({ error: link.error }, 400);
+  const dup = await env.DB.prepare("SELECT id FROM artworks WHERE video_url = ? AND user_id = ? AND status = 'active'").bind(link.url, user.id).first();
+  if (dup) return json({ error: "You already added this video." }, 409);
+  let projectId = null;
+  if (typeof body.projectId === "string" && body.projectId) {
+    const project = await env.DB.prepare("SELECT id FROM projects WHERE id = ? AND user_id = ?").bind(body.projectId, user.id).first();
+    if (project) projectId = project.id;
+  }
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  // Optional materials: a few small reference images + soundtrack links
+  const matImages = [];
+  const matImgs = Array.isArray(body.materialImages) ? body.materialImages.slice(0, MATERIAL_IMAGES_MAX) : [];
+  for (let i = 0; i < matImgs.length; i++) {
+    const d = matImgs[i];
+    if (typeof d !== "string" || !/^data:image\/webp;base64,[A-Za-z0-9+/=]+$/.test(d)) return json({ error: "A reference image could not be used." }, 400);
+    const bytes = fromB64(d.split(",")[1]);
+    if (bytes.length < 100 || bytes.length > MATERIAL_IMAGE_MAX_BYTES) return json({ error: "A reference image is too large. Use a smaller one." }, 400);
+    matImages.push({ key: `materials/${user.id}/${id}-${i}.webp`, bytes });
+  }
+  const soundtracks = cleanSoundtracks(body.soundtracks);
+  if (matImages.length && !env.IMAGES) return json({ error: "Reference images are not enabled yet." }, 503);
+  for (const mi of matImages) await env.IMAGES.put(mi.key, mi.bytes, { httpMetadata: { contentType: "image/webp" } });
+  const materialsJson = matImages.length || soundtracks.length ? JSON.stringify({ images: matImages.map(function (x) { return x.key; }), soundtracks }) : null;
+  await env.DB.prepare(
+    "INSERT INTO artworks (id, user_id, title, prompt, model, tags, editable_hint, image_key, width, height, created_at, category, media_type, video_url, video_platform, video_embed, video_thumb, materials, howto) VALUES (?, ?, ?, ?, ?, ?, ?, '', NULL, NULL, ?, ?, 'video', ?, ?, ?, ?, ?, ?)"
+  ).bind(id, user.id, title, prompt, model, (tags || []).join(","), hint, now, guessCategory(title, prompt, tags || []), link.url, link.platform, link.embed, link.thumb || "", materialsJson, howto).run();
+  if (projectId) {
+    await env.DB.prepare("INSERT OR IGNORE INTO project_items (project_id, artwork_id, added_at) VALUES (?, ?, ?)").bind(projectId, id, now).run();
+    await env.DB.prepare("UPDATE projects SET cover_artwork_id = COALESCE(cover_artwork_id, ?) WHERE id = ?").bind(id, projectId).run();
+  }
+  await awardPoints(env, user.id, id, "upload", POINTS_UPLOAD);
+  return json({ ok: true, verified: link.verified, artwork: artworkRow({ id, title, prompt, model, tags: (tags || []).join(","), editable_hint: hint, image_key: "", views: 0, created_at: now, media_type: "video", video_url: link.url, video_platform: link.platform, video_embed: link.embed, video_thumb: link.thumb || "", materials: materialsJson, howto }) }, 201);
+}
+
+const MATERIAL_IMAGES_MAX = 3;
+const MATERIAL_IMAGE_MAX_BYTES = 250000; // small on purpose: free R2 tier
+const SOUNDTRACKS_MAX = 3;
+
+function parseMaterials(row) {
+  try { const m = JSON.parse(row.materials || "null"); return m && typeof m === "object" ? m : null; } catch (e) { return null; }
+}
+
+async function deleteWorkFiles(env, row) {
+  if (row.image_key) await env.IMAGES.delete(row.image_key);
+  const m = parseMaterials(row);
+  if (m && Array.isArray(m.images)) for (const k of m.images) { try { await env.IMAGES.delete(k); } catch (e) { /* keep going */ } }
+}
+
+function cleanSoundtracks(list) {
+  const out = [];
+  if (!Array.isArray(list)) return out;
+  for (const it of list) {
+    if (!it || typeof it.url !== "string") continue;
+    let u;
+    try { u = new URL(it.url.trim()); } catch (e) { continue; }
+    if (u.protocol !== "https:" || u.username || u.password) continue;
+    const label = typeof it.label === "string" ? it.label.replace(/\s+/g, " ").trim().slice(0, 60) : "";
+    out.push({ label: label || u.hostname.replace(/^www\./, ""), url: u.toString().slice(0, 400) });
+    if (out.length >= SOUNDTRACKS_MAX) break;
+  }
+  return out;
+}
+
+function mediaFields(row) {
+  if (row.media_type === "video") {
+    const m = parseMaterials(row);
+    const materials = m ? { images: (m.images || []).map(function (k) { return "/img/" + k; }), soundtracks: m.soundtracks || [] } : null;
+    return { media_type: "video", howto: row.howto || "", materials: materials && (materials.images.length || materials.soundtracks.length) ? materials : null, image: row.video_thumb || "", video: { url: row.video_url || "", platform: row.video_platform || "", embed: row.video_embed || "" } };
+  }
+  return { media_type: "image", image: "/img/" + row.image_key };
+}
+
 function artworkRow(row) {
   return {
     id: row.id,
@@ -1256,7 +1441,7 @@ function artworkRow(row) {
     tags: row.tags ? row.tags.split(",").filter(Boolean) : [],
     editable_hint: row.editable_hint || "",
     category: row.category || "",
-    image: "/img/" + row.image_key,
+    ...mediaFields(row),
     width: row.width,
     height: row.height,
     views: row.views || 0,
@@ -1276,6 +1461,7 @@ async function createArtwork(request, env) {
   }
   const body = await readJson(request, 6000000);
   if (!body) return json({ error: "The image is too large. Please choose a smaller one." }, 400);
+  if (body.mediaType === "video") return createVideoWork(env, user, body);
   const title = typeof body.title === "string" ? body.title.replace(/\s+/g, " ").trim().slice(0, TITLE_MAX) : "";
   const prompt = typeof body.prompt === "string" ? body.prompt.trim().slice(0, PROMPT_MAX) : "";
   const model = typeof body.model === "string" ? body.model.replace(/\s+/g, " ").trim().slice(0, MODEL_MAX) : "";
@@ -1386,7 +1572,7 @@ async function updateArtwork(request, env, artworkId, action) {
     await env.DB.prepare("DELETE FROM project_items WHERE artwork_id = ?").bind(artworkId).run();
     await env.DB.prepare("UPDATE projects SET cover_artwork_id = NULL WHERE cover_artwork_id = ?").bind(artworkId).run();
     if (env.IMAGES) {
-      try { await env.IMAGES.delete(artwork.image_key); } catch (err) { /* row is already hidden */ }
+      try { await deleteWorkFiles(env, artwork); } catch (err) { /* row is already hidden */ }
     }
     return json({ ok: true });
   }
@@ -1401,7 +1587,7 @@ async function updateArtwork(request, env, artworkId, action) {
     let category = typeof body.category === "string" ? body.category.trim() : "";
     if (!category) {
       let bytes = null;
-      if (env.IMAGES) {
+      if (env.IMAGES && artwork.media_type !== "video") {
         try {
           const obj = await env.IMAGES.get(artwork.image_key);
           if (obj) bytes = new Uint8Array(await obj.arrayBuffer());
@@ -1414,6 +1600,9 @@ async function updateArtwork(request, env, artworkId, action) {
     if (!prompt) return json({ error: "Add the prompt." }, 400);
     await env.DB.prepare("UPDATE artworks SET title = ?, prompt = ?, model = ?, tags = ?, editable_hint = ?, category = ? WHERE id = ?")
       .bind(title, prompt, model, (tags || []).join(","), hint, category, artworkId).run();
+    if (artwork.media_type === "video" && typeof body.howTo === "string") {
+      await env.DB.prepare("UPDATE artworks SET howto = ? WHERE id = ?").bind(body.howTo.trim().slice(0, HOWTO_MAX), artworkId).run();
+    }
     const row = await env.DB.prepare("SELECT * FROM artworks WHERE id = ?").bind(artworkId).first();
     return json({ ok: true, artwork: artworkRow(row) });
   }
@@ -1436,7 +1625,7 @@ function publicCard(row) {
     prompt: row.prompt,
     model: row.model || "",
     category: row.category || "",
-    image: "/img/" + row.image_key,
+    ...mediaFields(row),
     views: row.views || 0,
     likes: row.likes || 0,
     saves: row.saves || 0,
@@ -1450,7 +1639,7 @@ async function recentArtworks(request, env) {
   const meUser = await getSessionUser(request, env);
   const hideClause = meUser ? " AND a.id NOT IN (SELECT artwork_id FROM artwork_hides WHERE user_id = ?)" : "";
   const stmt = env.DB.prepare(
-    "SELECT a.id, a.title, a.prompt, a.model, a.category, a.image_key, a.views, a.created_at, u.handle AS owner_handle, u.name AS owner_name, (SELECT COUNT(*) FROM artwork_likes al WHERE al.artwork_id = a.id) AS likes, (SELECT COUNT(*) FROM artwork_saves sv WHERE sv.artwork_id = a.id) AS saves FROM artworks a JOIN users u ON u.id = a.user_id WHERE a.status = 'active'" + hideClause + " ORDER BY a.created_at DESC LIMIT 12"
+    "SELECT a.id, a.title, a.prompt, a.model, a.category, a.image_key, a.media_type, a.video_url, a.video_platform, a.video_embed, a.video_thumb, a.views, a.created_at, u.handle AS owner_handle, u.name AS owner_name, (SELECT COUNT(*) FROM artwork_likes al WHERE al.artwork_id = a.id) AS likes, (SELECT COUNT(*) FROM artwork_saves sv WHERE sv.artwork_id = a.id) AS saves FROM artworks a JOIN users u ON u.id = a.user_id WHERE a.status = 'active'" + hideClause + " ORDER BY a.created_at DESC LIMIT 12"
   );
   const rows = meUser ? await stmt.bind(meUser.id).all() : await stmt.all();
   return json({ artworks: (rows.results || []).map(publicCard) });
@@ -1458,9 +1647,10 @@ async function recentArtworks(request, env) {
 
 async function featuredWorks(request, env) {
   const meUser = await getSessionUser(request, env);
+  const onlyVideos = new URL(request.url).searchParams.get("type") === "video";
   const hideClause = meUser ? " AND a.id NOT IN (SELECT artwork_id FROM artwork_hides WHERE user_id = ?)" : "";
   const stmt = env.DB.prepare(
-    "SELECT a.id, a.title, a.prompt, a.model, a.category, a.image_key, a.views, a.created_at, u.handle AS owner_handle, u.name AS owner_name, (SELECT COUNT(*) FROM artwork_likes al WHERE al.artwork_id = a.id) AS likes, (SELECT COUNT(*) FROM artwork_saves sv WHERE sv.artwork_id = a.id) AS saves FROM artworks a JOIN users u ON u.id = a.user_id WHERE a.status = 'active'" + hideClause + " ORDER BY a.views DESC, a.created_at DESC LIMIT 20"
+    "SELECT a.id, a.title, a.prompt, a.model, a.category, a.image_key, a.media_type, a.video_url, a.video_platform, a.video_embed, a.video_thumb, a.views, a.created_at, u.handle AS owner_handle, u.name AS owner_name, (SELECT COUNT(*) FROM artwork_likes al WHERE al.artwork_id = a.id) AS likes, (SELECT COUNT(*) FROM artwork_saves sv WHERE sv.artwork_id = a.id) AS saves FROM artworks a JOIN users u ON u.id = a.user_id WHERE a.status = 'active'" + (onlyVideos ? " AND a.media_type = 'video'" : "") + hideClause + " ORDER BY a.views DESC, a.created_at DESC LIMIT 40"
   );
   const arts = meUser ? await stmt.bind(meUser.id).all() : await stmt.all();
   const pages = await env.DB.prepare("SELECT page, views FROM page_views ORDER BY views DESC LIMIT 40").all();
@@ -1501,7 +1691,7 @@ async function reactToArtwork(request, env, artworkId, action) {
     let body;
     try { body = await request.json(); } catch (e) { body = {}; }
     const reason = body && typeof body.reason === "string" ? body.reason : "";
-    if (["nudity", "sexual", "racism", "bullying", "other"].indexOf(reason) === -1) return json({ error: "Choose a reason." }, 400);
+    if (["nudity", "sexual", "racism", "bullying", "broken_link", "other"].indexOf(reason) === -1) return json({ error: "Choose a reason." }, 400);
     const details = body && typeof body.details === "string" ? body.details.trim().slice(0, 1000) : "";
     if (reason === "other" && !details) return json({ error: "Please describe the problem." }, 400);
     const id = crypto.randomUUID();
@@ -1622,10 +1812,10 @@ async function mySaves(request, env) {
   const user = await getSessionUser(request, env);
   if (!user) return json({ error: "Not signed in" }, 401);
   const rows = await env.DB.prepare(
-    "SELECT s.artwork_id AS target, s.created_at AS saved_at, a.id AS aid, a.title AS title, a.image_key AS image_key, a.views AS views, u.handle AS owner_handle FROM artwork_saves s LEFT JOIN artworks a ON a.id = s.artwork_id AND a.status = 'active' LEFT JOIN users u ON u.id = a.user_id WHERE s.user_id = ? ORDER BY s.created_at DESC LIMIT 100"
+    "SELECT s.artwork_id AS target, s.created_at AS saved_at, a.id AS aid, a.title AS title, a.image_key AS image_key, a.media_type AS media_type, a.video_thumb AS video_thumb, a.views AS views, u.handle AS owner_handle FROM artwork_saves s LEFT JOIN artworks a ON a.id = s.artwork_id AND a.status = 'active' LEFT JOIN users u ON u.id = a.user_id WHERE s.user_id = ? ORDER BY s.created_at DESC LIMIT 100"
   ).bind(user.id).all();
   const saves = (rows.results || []).map(function (r) {
-    if (r.aid) return { id: r.aid, title: r.title, image: "/img/" + r.image_key, views: r.views || 0, handle: r.owner_handle, saved_at: r.saved_at };
+    if (r.aid) return { id: r.aid, title: r.title, image: r.media_type === "video" ? (r.video_thumb || "") : "/img/" + r.image_key, media_type: r.media_type === "video" ? "video" : "image", views: r.views || 0, handle: r.owner_handle, saved_at: r.saved_at };
     return { static_id: r.target.indexOf("static:") === 0 ? r.target.slice(7) : r.target, saved_at: r.saved_at };
   });
   return json({ saves: saves });
@@ -1641,11 +1831,11 @@ async function adminDeleteUser(request, env) {
   if (typeof target.email === "string" && target.email.toLowerCase() === ADMIN_EMAIL) {
     return json({ error: "The admin account cannot be deleted." }, 400);
   }
-  const artRows = await env.DB.prepare("SELECT id, image_key FROM artworks WHERE user_id = ?").bind(userId).all();
+  const artRows = await env.DB.prepare("SELECT id, image_key, materials FROM artworks WHERE user_id = ?").bind(userId).all();
   const artIds = (artRows.results || []).map((r) => r.id);
   for (const row of artRows.results || []) {
-    if (env.IMAGES && row.image_key) {
-      try { await env.IMAGES.delete(row.image_key); } catch (err) { /* row deletion still proceeds */ }
+    if (env.IMAGES) {
+      try { await deleteWorkFiles(env, row); } catch (err) { /* row deletion still proceeds */ }
     }
   }
   const artIn = artIds.length ? " IN (" + artIds.map(() => "?").join(",") + ")" : null;
@@ -1686,7 +1876,7 @@ async function adminDeleteArtwork(request, env, artworkId) {
   await env.DB.prepare("DELETE FROM artwork_reports WHERE artwork_id = ?").bind(artworkId).run();
   await env.DB.prepare("DELETE FROM notifications WHERE artwork_id = ?").bind(artworkId).run();
   if (env.IMAGES) {
-    try { await env.IMAGES.delete(artwork.image_key); } catch (err) { /* row is already hidden */ }
+    try { await deleteWorkFiles(env, artwork); } catch (err) { /* row is already hidden */ }
   }
   return json({ ok: true });
 }
