@@ -986,3 +986,24 @@
         }).catch(function () { /* no backend: keep the plain link */ });
     } catch (e) { /* nav auth entry is optional */ }
 })();
+
+/* For-sale link shown quietly in the site footer */
+(function () {
+  function addForSaleLink() {
+    try {
+      var footer = document.querySelector('footer.site-footer');
+      if (!footer || footer.querySelector('.forsale-link')) return;
+      var p = document.createElement('p');
+      p.className = 'forsale-link';
+      p.style.cssText = 'text-align:center;font-size:.8rem;opacity:.6;margin:.6rem 0 0';
+      var a = document.createElement('a');
+      a.href = 'https://sellmicrosaas.com/';
+      a.rel = 'nofollow noopener';
+      a.textContent = 'This project is for sale';
+      p.appendChild(a);
+      footer.appendChild(p);
+    } catch (e) { /* optional */ }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', addForSaleLink);
+  else addForSaleLink();
+})();
